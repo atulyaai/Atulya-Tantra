@@ -50,6 +50,19 @@ def _tool_filler(calls) -> str:
     phrases = [phrase for phrase in dict.fromkeys(phrases) if phrase]
     return (" ".join(phrases[:2]) + " ") if phrases else ""
 
+def _tool_call_key(call: ToolCall) -> tuple[str, str] | None:
+    """Canonical key for safely coalescing identical calls in one model turn."""
+    try:
+        arguments = call.arguments
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        if not isinstance(arguments, dict):
+            return None
+        encoded = json.dumps(arguments, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return call.name, encoded
+
 
 class Brain:
     """Turn conversation text into a model reply.
@@ -203,7 +216,19 @@ class Brain:
                     if filler:
                         text_parts.append(filler)
                         yield filler
-                results = await asyncio.gather(*(toolbox.call(call.name, call.arguments) for call in calls))
+                # Providers can emit the same call more than once in a single turn.
+                # Share its result so a duplicated mutation cannot queue or execute twice.
+                unique: dict[tuple[str, str], asyncio.Task] = {}
+                call_tasks = []
+                for call in calls:
+                    key = _tool_call_key(call)
+                    if key is None:
+                        call_tasks.append(asyncio.create_task(toolbox.call(call.name, call.arguments)))
+                        continue
+                    if key not in unique:
+                        unique[key] = asyncio.create_task(toolbox.call(call.name, call.arguments))
+                    call_tasks.append(unique[key])
+                results = await asyncio.gather(*call_tasks)
                 messages.append(Message(role="assistant", content="".join(text_parts), tool_calls=tuple(calls)))
                 messages.extend(
                     Message(role="tool", content=result or "(no result)", tool_call_id=call.id)
